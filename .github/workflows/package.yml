@@ -55,7 +55,7 @@ on:
         default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
@@ -325,6 +325,7 @@ jobs:
           PY
 
       - name: package
+        id: package
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
@@ -362,24 +363,75 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
           key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
 
-      - name: installation seed backup
-        if: always() && steps.refs.outputs.uses_seed == 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: installation-seed-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
-          retention-days: 1
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+      - name: upload to draft release
+        if: always() && (steps.package.outcome == 'success' || (steps.refs.outputs.uses_seed == 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+          OS_PROFILE: ${{ inputs.os }}
+          PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
+          RAM_TARGET: ${{ inputs.ram }}
+          USES_SEED: ${{ steps.refs.outputs.uses_seed }}
+          PKG_OUTCOME: ${{ steps.package.outcome }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          command -v gh >/dev/null 2>&1 || brew install gh
 
-      - name: images
-        uses: actions/upload-artifact@v4
-        with:
-          name: images-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}${{ inputs.ram == 'all' && '' || format('-{0}', inputs.ram) }}
-          retention-days: 1
-          if-no-files-found: error
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/boot/boot*.img
-            ${{ steps.refs.outputs.work_dir }}/payload/payload.img
-            ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
-            ${{ steps.refs.outputs.work_dir }}/package.manifest.json
+          STAGING="$(mktemp -d)"
+          ASSETS=()
+
+          if [ "$USES_SEED" = "true" ] && [ -f "$WORK_DIR/runtime/data.dbr" ]; then
+            SEED_ZIP="$STAGING/installation-seed-${OS_PROFILE}-${PAGE_SIZE}.zip"
+            SEED_FILES=("$WORK_DIR/runtime/data.dbr")
+            [ -f "$WORK_DIR/runtime/inputs.json" ] && SEED_FILES+=("$WORK_DIR/runtime/inputs.json")
+            zip -j "$SEED_ZIP" "${SEED_FILES[@]}"
+            ASSETS+=("$SEED_ZIP")
+          fi
+
+          if [ "$PKG_OUTCOME" = "success" ]; then
+            IMG_FILES=(
+              "$WORK_DIR"/boot/boot*.img
+              "$WORK_DIR/payload/payload.img"
+              "$WORK_DIR/kernel/kernel.macho"
+              "$WORK_DIR/package.manifest.json"
+            )
+            FOUND_IMGS=0
+            for f in "${IMG_FILES[@]}"; do
+              if [ -f "$f" ]; then
+                ASSETS+=("$f")
+                FOUND_IMGS=$((FOUND_IMGS + 1))
+              fi
+            done
+            if [ "$FOUND_IMGS" -eq 0 ]; then
+              echo "::error::No packaged image files found under $WORK_DIR"
+              exit 1
+            fi
+          fi
+
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No files to upload."
+            exit 0
+          fi
+
+          RAM_SUFFIX=""
+          [ "$RAM_TARGET" != "all" ] && RAM_SUFFIX="-${RAM_TARGET}"
+          TAG="build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          TITLE="images-${OS_PROFILE}-${PAGE_SIZE}${RAM_SUFFIX} (run #${GITHUB_RUN_NUMBER})"
+          NOTES=$(printf "Draft build from workflow run #%s (%s)\n\n- OS: \`%s\`\n- Page size: \`%s\`\n- RAM: \`%s\`\n- Commit: \`%s\`\n- Run: %s/%s/actions/runs/%s\n" \
+            "$GITHUB_RUN_NUMBER" "$PKG_OUTCOME" "$OS_PROFILE" "$PAGE_SIZE" "$RAM_TARGET" "$GITHUB_SHA" \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+
+          RELEASE_URL=$(gh release create "$TAG" "${ASSETS[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --draft \
+            --title "$TITLE" \
+            --notes "$NOTES")
+
+          echo "Draft release created: $RELEASE_URL"
+          {
+            echo "### Draft Release"
+            echo "Build outputs uploaded to private Draft Release (does not consume Actions Artifact quota):"
+            echo "- $RELEASE_URL"
+          } >> "$GITHUB_STEP_SUMMARY"
